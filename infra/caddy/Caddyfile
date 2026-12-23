@@ -1,0 +1,50 @@
+{
+	# Never store ACME account or admin API publicly
+	admin off
+}
+
+{$FAMILYVAULT_DOMAIN:vault.home.arpa} {
+	# Default `internal` issues trusted local CA certs for VPN/home domains.
+	# Set CADDY_TLS_DIRECTIVE=you@example.com only if serving a public domain.
+	tls {$CADDY_TLS_DIRECTIVE:internal}
+
+	encode zstd gzip
+
+	# Enforce upload cap slightly above backend 25 MiB limit to allow multipart framing
+	request_body {
+		max_size 35MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# Structured access logs without sensitive headers/cookies
+	log {
+		output stdout
+		format json
+	}
+
+	# Route API and health checks to FastAPI backend
+	handle /api/* {
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /health* {
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Everything else goes to the hardened React/Nginx SPA container
+	handle {
+		reverse_proxy frontend:80
+	}
+}

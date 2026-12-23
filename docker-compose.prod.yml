@@ -1,0 +1,214 @@
+# FamilyVault Home Server Production Stack
+# Usage:
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+#
+# Network isolation:
+# - `familyvault_backend_net` is `internal: true`: PostgreSQL, worker, and backup
+#   containers have ZERO direct internet access and ZERO host ports published.
+# - `caddy` binds ONLY to `${VPN_BIND_IP:-127.0.0.1}` (recommended: WireGuard IP 10.8.0.1).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: familyvault-postgres-prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-familyvault}
+      POSTGRES_USER: ${POSTGRES_USER:-familyvault_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.production}
+    volumes:
+      - ${DATA_DIR:-./data}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-familyvault_user} -d ${POSTGRES_DB:-familyvault}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - familyvault_backend_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: familyvault-backend-prod
+    restart: unless-stopped
+    env_file:
+      - path: .env.production
+        required: false
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      STORAGE_LOCAL_PATH: /app/storage_data
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --proxy-headers --forwarded-allow-ips='*'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DATA_DIR:-./data}/storage:/app/storage_data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - familyvault_backend_net
+      - familyvault_edge_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    container_name: familyvault-frontend-prod
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - familyvault_edge_net
+
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: familyvault-caddy-prod
+    restart: unless-stopped
+    environment:
+      FAMILYVAULT_DOMAIN: ${FAMILYVAULT_DOMAIN:-vault.home.arpa}
+      CADDY_TLS_DIRECTIVE: ${CADDY_TLS_DIRECTIVE:-internal}
+    ports:
+      # Bound exclusively to VPN/loopback IP so unauthorized public users cannot reach the app.
+      - "${VPN_BIND_IP:-127.0.0.1}:80:80"
+      - "${VPN_BIND_IP:-127.0.0.1}:443:443"
+    volumes:
+      - ${CADDYFILE_PATH:-./infra/caddy/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR:-./data}/caddy_data:/data
+      - ${DATA_DIR:-./data}/caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - familyvault_edge_net
+
+  cloudflared:
+    image: cloudflare/cloudflared:2024.12.2
+    container_name: familyvault-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token
+      - ${CLOUDFLARE_TUNNEL_TOKEN:-replace_with_cloudflare_tunnel_token}
+    depends_on:
+      caddy:
+        condition: service_started
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - familyvault_edge_net
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: familyvault-worker-prod
+    restart: unless-stopped
+    env_file:
+      - path: .env.production
+        required: false
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      STORAGE_LOCAL_PATH: /app/storage_data
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DATA_DIR:-./data}/storage:/app/storage_data:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - familyvault_backend_net
+
+  backup:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: familyvault-backup-prod
+    restart: unless-stopped
+    env_file:
+      - path: .env.production
+        required: false
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      STORAGE_LOCAL_PATH: /app/storage_data
+      BACKUP_OUTPUT_DIR: /app/backups
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          python -m app.cli backup create && \
+          latest=$$(ls -t /app/backups/familyvault-*.fvbkp | head -n1) && \
+          python -m app.cli backup verify "$$latest" || \
+          echo "Backup run encountered an error" >&2
+          sleep "${BACKUP_INTERVAL_SECONDS:-86400}"
+        done
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DATA_DIR:-./data}/storage:/app/storage_data:ro
+      - ${DATA_DIR:-./data}/backups:/app/backups
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - familyvault_backend_net
+
+networks:
+  familyvault_backend_net:
+    driver: bridge
+    internal: true
+  familyvault_edge_net:
+    driver: bridge

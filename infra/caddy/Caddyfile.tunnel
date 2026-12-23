@@ -1,0 +1,53 @@
+{
+	admin off
+	auto_https off
+}
+
+# Used with Cloudflare Tunnel (`--profile tunnel`).
+# Cloudflare terminates public HTTPS at the edge and forwards traffic inside
+# Docker's private network to `http://caddy:80`.
+:80 {
+	encode zstd gzip
+
+	# Keep slightly below Cloudflare free-plan 100 MB cap and aligned with 25 MiB encrypted blobs
+	request_body {
+		max_size 35MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+
+	# Keep operational metrics private on the server rather than exposing counts over public DNS
+	handle /health/metrics {
+		respond 403
+	}
+
+	handle /api/* {
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle /health* {
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle {
+		reverse_proxy frontend:80
+	}
+}

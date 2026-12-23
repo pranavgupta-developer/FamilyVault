@@ -1,0 +1,47 @@
+# ==============================================================================
+# FamilyVault WireGuard VPN Server Template (/etc/wireguard/wg0.conf)
+# ==============================================================================
+# Purpose:
+#   Provides encrypted, private remote access for authorized family devices
+#   without exposing FamilyVault HTTP/HTTPS, PostgreSQL, or SSH to the public internet.
+#
+# Generate keys on the home server:
+#   wg genkey | tee server_private.key | wg pubkey > server_public.key
+#   chmod 600 server_private.key
+# ==============================================================================
+
+[Interface]
+Address = 10.8.0.1/24
+ListenPort = 51820
+PrivateKey = REPLACE_WITH_SERVER_PRIVATE_KEY
+SaveConfig = false
+
+# Do NOT add MASQUERADE/internet forwarding unless you intentionally want a full-tunnel VPN.
+# Keeping forwarding disabled means family devices ONLY reach the FamilyVault host (10.8.0.1)
+# over VPN, leaving regular internet browsing on their own connection.
+
+# --- Example Peer 1: Family Admin Laptop ---
+[Peer]
+PublicKey = REPLACE_WITH_CLIENT1_PUBLIC_KEY
+# PresharedKey = REPLACE_WITH_OPTIONAL_PSK
+AllowedIPs = 10.8.0.2/32
+
+# --- Example Peer 2: Family Member Phone ---
+[Peer]
+PublicKey = REPLACE_WITH_CLIENT2_PUBLIC_KEY
+# PresharedKey = REPLACE_WITH_OPTIONAL_PSK
+AllowedIPs = 10.8.0.3/32
+
+
+# ==============================================================================
+# Client Configuration Example (on Laptop / Phone WireGuard App)
+# ==============================================================================
+# [Interface]
+# PrivateKey = REPLACE_WITH_CLIENT1_PRIVATE_KEY
+# Address = 10.8.0.2/32
+#
+# [Peer]
+# PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
+# Endpoint = your-home-ddns.example.net:51820
+# AllowedIPs = 10.8.0.1/32
+# PersistentKeepalive = 25

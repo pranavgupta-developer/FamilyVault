@@ -1,0 +1,16 @@
+# Optional Prometheus scrape configuration for home-server observability
+# Run Prometheus bound strictly to loopback or WireGuard IP (127.0.0.1 / 10.8.0.1).
+
+global:
+  scrape_interval: 60s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: familyvault_readiness
+    scheme: https
+    metrics_path: /health/metrics
+    tls_config:
+      insecure_skip_verify: true  # Replace with Caddy internal root CA if desired
+    static_configs:
+      - targets:
+          - vault.home.arpa
